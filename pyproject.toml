@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moge4d"
+version = "0.1.0"
+description = "MoGe-4D inference for dynamic 4D reconstruction and tracking from RGB video"
+requires-python = ">=3.10"
+dependencies = [
+    # torch.nn.attention.varlen is available starting with PyTorch 2.10.
+    "torch>=2.10",
+    "numpy",
+    "scipy",
+    "opencv-python-headless",
+    "pillow",
+    "click",
+    "tqdm",
+    "huggingface-hub",
+    "safetensors",
+    "imageio[ffmpeg]",
+    "matplotlib",
+    "trimesh",
+    "gsplat>=1.4",
+    "utils3d @ git+https://github.com/EasternJournalist/utils3d.git",
+]
+
+[project.urls]
+Repository = "https://github.com/microsoft/MoGe-4D"
+
+# RigIDTrack is accompanying source code with a separate Blender environment.
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["moge4d", "moge4d.*"]
+
+[tool.setuptools.package-data]
+"moge4d.model.modules.dinov2" = ["LICENSE"]

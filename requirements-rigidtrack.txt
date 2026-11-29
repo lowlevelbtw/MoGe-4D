@@ -1,0 +1,10 @@
+# Install in a separate Python 3.11 environment for Blender 4.5.2.
+--extra-index-url https://download.blender.org/pypi/
+bpy==4.5.2
+click
+numpy
+opencv-python
+pillow
+tqdm
+typing_extensions
+utils3d @ git+https://github.com/EasternJournalist/utils3d.git

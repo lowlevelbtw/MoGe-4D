@@ -3,7 +3,21 @@
 ##
 ## Get latest from https://github.com/github/gitignore/blob/main/VisualStudio.gitignore
 
+# Python package build artifacts
+/build/
+/dist/
+*.egg-info/
+
+# Local validation files
+/tests/
+**/test_*.py
+**/*_test.py
+
 # User-specific files
+/pretrained_local
+/test_videos
+/infer_output
+*.pt
 *.rsuser
 *.suo
 *.user
