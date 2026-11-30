@@ -18,7 +18,10 @@ import numpy as np
 import cv2
 from tqdm import tqdm, trange
 from PIL import Image, PngImagePlugin
-import utils3d
+try:
+    import utils3d_moge4d as utils3d
+except ImportError:
+    import utils3d
 
 from .utils import get_instance_random_float, is_mesh_object_locally_static
 

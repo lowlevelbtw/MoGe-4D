@@ -6,7 +6,10 @@ from typing import Literal, Sequence
 
 import numpy as np
 import torch
-import utils3d
+try:
+    import utils3d_moge4d as utils3d
+except ImportError:
+    import utils3d
 
 from .options import RenderOptions, ViewMotion
 

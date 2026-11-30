@@ -12,7 +12,10 @@ from PIL import Image, PngImagePlugin
 
 import numpy as np
 import cv2 
-import utils3d
+try:
+    import utils3d_moge4d as utils3d
+except ImportError:
+    import utils3d
 
 from .toolbox import filter_dict
 

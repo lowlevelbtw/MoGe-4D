@@ -21,8 +21,12 @@ dependencies = [
     "imageio[ffmpeg]",
     "matplotlib",
     "trimesh",
+    "utils3d_moge4d @ git+https://github.com/EasternJournalist/utils3d_moge4d.git",
+]
+
+[project.optional-dependencies]
+demo = [
     "gsplat>=1.4",
-    "utils3d @ git+https://github.com/EasternJournalist/utils3d.git",
 ]
 
 [project.urls]

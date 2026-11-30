@@ -15,7 +15,10 @@ import torch.utils
 import torch.utils.checkpoint
 import torch.amp
 import torch.version
-import utils3d
+try:
+    import utils3d_moge4d as utils3d
+except ImportError:
+    import utils3d
 from huggingface_hub import PyTorchModelHubMixin, snapshot_download
 from abc import abstractmethod
 

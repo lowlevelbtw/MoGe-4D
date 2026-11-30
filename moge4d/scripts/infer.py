@@ -30,7 +30,10 @@ import trimesh
 import trimesh.visual
 import click
 import imageio
-import utils3d
+try:
+    import utils3d_moge4d as utils3d
+except ImportError:
+    import utils3d
 from tqdm import trange
 
 from ..model import MoGe4DModel, InferenceSession
@@ -73,7 +76,7 @@ def _parse_frame_slice(frame_slice: str) -> tuple[Optional[int], Optional[int], 
         slice_parts = tuple(map(lambda x: int(x) if x else None, frame_slice.split(':')))
         return slice_parts + (None,) * (3 - len(slice_parts))
     except ValueError:
-        raise ValueError(f'Invalid frame_slice format: {frame_slice}. Expected format is "{{start}}:{{end}}:{{skip}}".')
+        raise ValueError(f'Invalid frame slice: {frame_slice}. Expected format is "{{start}}:{{end}}:{{skip}}".')
 
 
 def _mean_camera_extrinsics(extrinsics: np.ndarray) -> np.ndarray:
@@ -123,6 +126,19 @@ def _trajectory_segments(points_world: dict[int, np.ndarray], valid_masks: dict[
     return vertices.numpy(), attributes.numpy()
 
 
+def _require_gsplat():
+    """Import gsplat or raise an actionable CLI error when Gaussian-splatting rendering is requested."""
+    try:
+        import gsplat
+    except ImportError as exc:
+        raise click.ClickException(
+            'Gaussian splatting rendering (--render-mode gs) requires `gsplat>=1.4`. '
+            'Install it with `pip install "gsplat>=1.4"` (or `pip install -e ".[demo]"`), '
+            'or pass `--render-mode pcd` to render point clouds without gsplat.'
+        ) from exc
+    return gsplat
+
+
 @torch.no_grad()
 def _rasterize_recon4d_views(points: torch.Tensor, colors: torch.Tensor, gaussians: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None, intrinsics: torch.Tensor, extrinsics: torch.Tensor, size: tuple[int, int], options: RenderOptions, pixel_scale: float, backgrounds: Sequence[tuple[float, float, float]] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Rasterize shared geometry with B color variants and one common occlusion depth."""
@@ -134,7 +150,7 @@ def _rasterize_recon4d_views(points: torch.Tensor, colors: torch.Tensor, gaussia
     if points.shape[0] == 0:
         return background_colors[:, None, None].expand(batch, height, width, 3).clone(), points.new_full((height, width), torch.inf)
     if gaussians is not None:
-        import gsplat
+        gsplat = _require_gsplat()
 
         quats, scales, opacities = gaussians
         images, alphas, *_, median, _ = gsplat.rasterization_2dgs(
@@ -174,28 +190,12 @@ def _trajectory_overlay(size: tuple[int, int], vertices: np.ndarray, colors: np.
 
 
 @torch.no_grad()
-def _camera_depth_maps(session: InferenceSession, num_tokens_query: int, sky_threshold: float) -> list[np.ndarray]:
-    """Query only self geometry for camera depth backgrounds, trail occlusion and follow-camera scales."""
+def _predict_depth_maps(session: InferenceSession, sky_threshold: float, *, num_tokens_query: int | None = None) -> list[np.ndarray]:
+    """Query each frame's depth for visualization, masking sky with infinity."""
     queries = [(frame, frame) for frame in range(session.num_frames)]
-    with timeit(f'Predict camera depth maps ({len(queries)} queries)', sync=torch.cuda.synchronize):
-        maps = session.predict_maps(queries, num_tokens_query=num_tokens_query, return_sky_mask=True, return_point_map_ego=True)
-    depths = []
-    for frame in range(session.num_frames):
-        points_self = maps[(frame, frame)]['point_map_ego']
-        # Exclude sky from occluding geometry even when its point predictions are invalid.
-        non_sky = maps[(frame, frame)]['sky_mask'] <= sky_threshold
-        depth = torch.where(non_sky, points_self[..., 2].float(), torch.inf)
-        depths.append(depth.cpu().numpy())
-        del maps[(frame, frame)]
-    return depths
-
-
-@torch.no_grad()
-def _reconstruction_depth_maps(session: InferenceSession, sky_threshold: float) -> list[np.ndarray]:
-    """Query full-resolution self depths for the composite depth panel and visualization scales."""
-    queries = [(frame, frame) for frame in range(session.num_frames)]
-    with timeit(f'Predict reconstruction depth maps ({len(queries)} queries)', sync=torch.cuda.synchronize):
-        maps = session.predict_maps(queries, return_depth_map=True, return_sky_mask=True)
+    query_kwargs = {} if num_tokens_query is None else {'num_tokens_query': num_tokens_query}
+    with timeit(f'Depth estimation for visualization ({len(queries)} queries)', sync=torch.cuda.synchronize):
+        maps = session.predict_maps(queries, return_depth_map=True, return_sky_mask=True, **query_kwargs)
     depths = []
     for frame in range(session.num_frames):
         result = maps.pop((frame, frame))
@@ -205,11 +205,11 @@ def _reconstruction_depth_maps(session: InferenceSession, sky_threshold: float) 
 
 
 def _load_inference_model(*, pretrained_model_name_or_path: str | None, device_name: str, precision: str) -> MoGe4DModel:
-    logger.info('Load model...')
+    logger.info('Loading model...')
     if pretrained_model_name_or_path is None:
         raise click.UsageError('Provide --pretrained before the input subcommand.')
     model = MoGe4DModel.from_pretrained(pretrained_model_name_or_path).to(torch.device(device_name)).eval()
-    logger.info("Model loaded. #Parameters: %s.", f'{sum(p.numel() for p in model.parameters()):,}')
+    logger.info("Model loaded (%s parameters).", f'{sum(p.numel() for p in model.parameters()):,}')
     if precision != 'fp32':
         model.enable_mixed_precision(precision, inference=True)
     return model
@@ -230,7 +230,7 @@ def _prepare_inference(
 ):
     device = model.device
 
-    logger.info('Read input...')
+    logger.info('Loading input...')
     if frame_slice:
         frame_start, frame_end, frame_skip = _parse_frame_slice(frame_slice)
     else:
@@ -262,7 +262,7 @@ def _prepare_inference(
 
     share_frame_size = all(img.shape == input_images_np[0].shape for img in input_images_np)
     logger.info(
-        'Read %s frames. FPS: %s. Resolution: %sx%s.',
+        'Loaded %s frames. Input FPS: %s. First-frame resolution: %sx%s.',
         len(input_images_np),
         input_fps if input_fps is not None else 'N/A',
         input_images_np[0].shape[1],
@@ -273,11 +273,11 @@ def _prepare_inference(
     save_path = Path(output_path, save_name)
     save_path.mkdir(exist_ok=True, parents=True)
 
-    logger.info('Encode images...')
+    logger.info('Encoding input frames...')
     pose_graph_options = {}
     if pose_graph_robust or pose_graph_edge_budget is not None:
         pose_graph_options = {'pose_graph_robust': pose_graph_robust, 'pose_graph_edge_budget': pose_graph_edge_budget}
-    with timeit('Encoding', sync=torch.cuda.synchronize):
+    with timeit('Context encoding', sync=torch.cuda.synchronize):
         # Model layout follows the container type, so equal-size frames must be stacked to activate the dense batched encoder/decoder path; keep input_images_pt as a list for downstream per-frame rendering.
         session = model.infer(torch.stack(input_images_pt) if share_frame_size else input_images_pt, input_timestamps, num_tokens_context=num_tokens_context, **pose_graph_options)
 
@@ -394,10 +394,10 @@ def _select_support_frames(ctx: click.Context, max_support_frames: int | None) -
 
 
 @cli.command('depth', help='Perform depth estimation task.')
-@click.option('--maps', 'save_maps_', is_flag=True, help='Whether to save output maps (e.g. depth map / point maps) as images.')
-@click.option('--maps-vis', 'save_maps_vis_', is_flag=True, help='Whether to save visualization of output maps (e.g. colorized depth map) as images. By default, only raw output maps are saved for reconstruction and tracking tasks.')
-@click.option('--render-video', 'save_render_video_', is_flag=True, help='Whether to save a videos for visualization purposes.')
-@click.option('--num-tokens-query', '--ntq', type=int, default=2500, help='Number of tokens for decoding per frame.')
+@click.option('--maps', 'save_maps_', is_flag=True, help='Save raw predicted maps.')
+@click.option('--maps-vis', 'save_maps_vis_', is_flag=True, help='Save colorized map visualizations.')
+@click.option('--render-video', 'save_render_video_', is_flag=True, help='Save visualization videos.')
+@click.option('--num-tokens-query', '--ntq', type=int, default=2500, help='Spatial token budget per query.')
 @click.pass_context
 def depth(
     ctx: click.Context,
@@ -419,7 +419,7 @@ def depth(
     save_path_depth.mkdir(exist_ok=True, parents=True)
 
     queries = [(i, i) for i in range(num_frames)]
-    with timeit(f'Predict depth maps ({len(queries)} queries)', sync=torch.cuda.synchronize):
+    with timeit(f'Depth estimation ({len(queries)} queries)', sync=torch.cuda.synchronize):
         results_pt = session.predict_maps(queries, num_tokens_query=num_tokens_query, return_depth_map=True)
     results_np = to_numpy(results_pt)
 
@@ -489,17 +489,13 @@ def _get_tracking_maps(
 @cli.command('recon4d', help='Perform dynamic 4D reconstruction.')
 @click.option('--source', '--src', 'tracking_source_str', type=str, default='support_frames', show_default=True, help='Source frame index or comma-separated indices; "support_frames" selects them automatically using visibility coverage.')
 @click.option('--max-support-frames', type=click.IntRange(min=1), default=16, show_default=True, help='Maximum automatically selected source frames; only applies to --source support_frames.')
-@click.option('--num-tokens-query', type=int, default=1600, help='Number of tokens for decoding per frame.')
-@click.option('--maps', 'save_maps_', is_flag=True, help='Whether to save output maps (e.g. depth map / point maps) as images.')
-@click.option('--maps-vis', 'save_maps_vis_', is_flag=True, help='Whether to save visualization of output maps (e.g. colorized depth map) as images. By default, only raw output maps are saved for reconstruction and tracking tasks.')
-@click.option('--render-mode', type=click.Choice(['gs', 'pcd']), default='gs', help='' \
-                            'The mode for visualizing or saving point clouds. ' \
-                            '"pcd" mode directly rasterizes points, which is more efficient but may have worse visual quality. ' \
-                            '"gs" mode renders Gaussian splats, which can produce smoother and better-looking results but is more computationally expensive. The "gs" mode requires GSplatting library'
-)
-@click.option('--ply', 'save_ply_', is_flag=True, help='Whether to save point clouds in .ply format.')
-@click.option('--render-video', 'save_render_video_', is_flag=True, help='Whether to save a videos for visualization purposes.')
-@click.option('--map-video', 'save_map_video_', is_flag=True, help='Whether to save videos of auxiliary maps for visualization purposes.')
+@click.option('--num-tokens-query', type=int, default=1600, help='Spatial token budget per query.')
+@click.option('--maps', 'save_maps_', is_flag=True, help='Save raw predicted maps.')
+@click.option('--maps-vis', 'save_maps_vis_', is_flag=True, help='Save colorized map visualizations.')
+@click.option('--render-mode', type=click.Choice(['gs', 'pcd']), default='gs', help='Visualization renderer: "pcd" for faster point rendering, "gs" for smoother Gaussian splatting (requires gsplat).')
+@click.option('--ply', 'save_ply_', is_flag=True, help='Save point clouds as PLY files.')
+@click.option('--render-video', 'save_render_video_', is_flag=True, help='Save visualization videos.')
+@click.option('--map-video', 'save_map_video_', is_flag=True, help='Save auxiliary-map visualization videos.')
 @click.option('--frame-interp', type=click.IntRange(min=1), default=2, show_default=True, help='World tracking interpolation factor for point positions and visualization camera motion.')
 @click.option('--freeze-background', is_flag=True, help='Freeze static geometry at source self time; disabled by default.')
 @click.option('--ground-grid', 'render_ground_grid', is_flag=True, help='Draw a dark-gray 1 m world grid at the lowest predicted point; requires metric output.')
@@ -510,7 +506,7 @@ def _get_tracking_maps(
 @click.option('--render-camera-trajectory/--no-render-camera-trajectory', default=True, show_default=True, help='Render fading camera frustums and an opaque yellow camera-position path. When disabled, only the current camera is shown.')
 @click.option('--render-camera/--no-render-camera', default=True, show_default=True, help='Render the camera frustum.')
 @click.option('--render-input-overlay/--no-render-input-overlay', default=True, show_default=True, help='Overlay the current input frame on the world-space visualization.')
-@click.option('--render-wipe/--no-render-wipe', default=True, show_default=True, help='Cycle four RGB/geometry bands in the warp summary; disabling shows RGB without hiding source previews.')
+@click.option('--render-wipe/--no-render-wipe', default=True, show_default=True, help='Alternate RGB and shaded geometry in overview.mp4; disabling shows RGB without hiding source previews.')
 @click.option('--render-trajectory/--no-render-trajectory', default=True, show_default=True, help='Render point trajectories in both world and camera videos.')
 @click.option('--trajectory-stride', type=click.IntRange(min=1), default=RenderOptions.trajectory_stride, show_default=True, help='Pixel stride for trajectories in both views.')
 @click.option('--trajectory-length', type=click.IntRange(min=0), default=RenderOptions.trajectory_length, show_default=True, help='Trajectory history in original frames; zero disables trajectories in both views.')
@@ -575,19 +571,19 @@ def recon4d(
     if render_ground_grid and (not session.apply_metric_scale or getattr(session.model, 'scale_head', None) is None):
         raise click.UsageError('--ground-grid requires metric scaling and a scale head.')
 
-    if render_mode == 'gs':
-        import gsplat
+    if render_mode == 'gs' and save_render_video_:
+        _require_gsplat()
 
     num_frames = session.num_frames
 
     if tracking_source_str == 'support_frames':
-        with timeit('Select tracking source frames', sync=torch.cuda.synchronize):
+        with timeit('Support-frame selection', sync=torch.cuda.synchronize):
             track_source_indices = _select_support_frames(ctx, max_support_frames)
             logger.info('Selected support frames: %s', track_source_indices)
     else:
         track_source_indices = list(map(int, tracking_source_str.split(',')))
 
-    logger.info('Running 4D Reconstruction')
+    logger.info('Reconstructing 4D geometry...')
     save_path_tracking = save_path / 'recon4d'
     save_path_tracking.mkdir(exist_ok=True, parents=True)
 
@@ -598,7 +594,7 @@ def recon4d(
     fov_x = torch.rad2deg(fov_x)
 
     queries = [(source, target) for target in range(num_frames) for source in track_source_indices]
-    with timeit(f'Predict 4D reconstruction maps ({len(queries)} queries)', sync=torch.cuda.synchronize):
+    with timeit(f'4D reconstruction ({len(queries)} queries)', sync=torch.cuda.synchronize):
         results_pt = _get_tracking_maps(session, queries, num_tokens_query=num_tokens_query, return_tangent_map=render_mode == 'gs' or (save_render_video_ and tangent_edge), extrinsics=extrinsics_pt, freeze_background=freeze_background, return_normal_map=render_geometry or save_maps_ or save_maps_vis_ or save_map_video_)
 
     # Keep self-query edge rejection and add target-specific canonical tangent consistency.
@@ -624,12 +620,12 @@ def recon4d(
         # TODO(perf): decode and cull queries in chunks to avoid holding all PCD tangents at peak memory.
 
     if save_ply_ or save_maps_ or save_maps_vis_ or save_map_video_:
-        with timeit('Move auxiliary results to CPU'):
+        with timeit('Preparing auxiliary map exports'):
             results_np = to_numpy(results_pt)
 
     # Visualize auxiliary maps
     if save_map_video_:
-        for source in tqdm(track_source_indices, desc='Saving auxiliary maps video'):
+        for source in tqdm(track_source_indices, desc='Saving auxiliary-map videos'):
             write_video(
                 save_path_tracking / f'{source:04d}_tracking_aux_maps_vis.mp4',
                 [
@@ -658,14 +654,14 @@ def recon4d(
             )
             
     if save_render_video_:
-        camera_depths = _camera_depth_maps(session, num_tokens_query, options.sky_threshold)
+        depth_maps = _predict_depth_maps(session, options.sky_threshold, num_tokens_query=num_tokens_query)
         world_up = np.array([0., 0., 1.])
         ground_grid = make_ground_grid(maps['point_map_world'] for maps in results_pt.values()) if render_ground_grid else None
-        render_recon4d(input_images_pt=input_images_pt, save_path_tracking=save_path_tracking, output_fps=output_fps, results_pt=results_pt, intrinsics_pt=intrinsics_pt, extrinsics_pt=extrinsics_pt, world_edge_masks_pt=world_edge_masks_pt, camera_depths=camera_depths, options=options, motion=motion, view_mode=view_mode, frame_interp=frame_interp, render_mode=render_mode, render_visibility_light=render_visibility_light, render_camera_trajectory=render_camera_trajectory, render_input_overlay=render_input_overlay, render_wipe=render_wipe, render_trajectory=render_trajectory, render_geometry=render_geometry, world_up=world_up, ground_grid=ground_grid)
+        render_recon4d(input_images_pt=input_images_pt, save_path_tracking=save_path_tracking, output_fps=output_fps, results_pt=results_pt, intrinsics_pt=intrinsics_pt, extrinsics_pt=extrinsics_pt, world_edge_masks_pt=world_edge_masks_pt, depth_maps=depth_maps, options=options, motion=motion, view_mode=view_mode, frame_interp=frame_interp, render_mode=render_mode, render_visibility_light=render_visibility_light, render_camera_trajectory=render_camera_trajectory, render_input_overlay=render_input_overlay, render_wipe=render_wipe, render_trajectory=render_trajectory, render_geometry=render_geometry, world_up=world_up, ground_grid=ground_grid)
 
 
 @torch.no_grad()
-def render_recon4d(*, input_images_pt: list[torch.Tensor], save_path_tracking: Path, output_fps: int, results_pt: dict[tuple[int, int], dict[str, torch.Tensor]], intrinsics_pt: dict[int, torch.Tensor], extrinsics_pt: dict[int, torch.Tensor], world_edge_masks_pt: dict[tuple[int, int], torch.Tensor], camera_depths: list[np.ndarray], options: RenderOptions, motion: ViewMotion, view_mode: str, frame_interp: int, render_mode: str = 'pcd', render_visibility_light: bool = True, render_camera_trajectory: bool = True, render_input_overlay: bool = True, render_wipe: bool = True, render_trajectory: bool = True, render_geometry: bool = True, world_up: np.ndarray | None = None, ground_grid: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
+def render_recon4d(*, input_images_pt: list[torch.Tensor], save_path_tracking: Path, output_fps: int, results_pt: dict[tuple[int, int], dict[str, torch.Tensor]], intrinsics_pt: dict[int, torch.Tensor], extrinsics_pt: dict[int, torch.Tensor], world_edge_masks_pt: dict[tuple[int, int], torch.Tensor], depth_maps: list[np.ndarray], options: RenderOptions, motion: ViewMotion, view_mode: str, frame_interp: int, render_mode: str = 'pcd', render_visibility_light: bool = True, render_camera_trajectory: bool = True, render_input_overlay: bool = True, render_wipe: bool = True, render_trajectory: bool = True, render_geometry: bool = True, world_up: np.ndarray | None = None, ground_grid: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
     """Stream camera/world views and the warp summary for app and baselines."""
     num_frames = len(input_images_pt)
     device = input_images_pt[0].device
@@ -679,10 +675,9 @@ def render_recon4d(*, input_images_pt: list[torch.Tensor], save_path_tracking: P
     FRUSTUM_TRAIL_LENGTH, FRUSTUM_MIN_ALPHA = 15, 0.2
     if render_mode == 'gs':
         gs_scale_factors_pt = {source: results_pt[(source, source)]['point_map_ego'][..., 2:3] * .5 for source in track_source_indices}
-    if render_mode == 'gs':
-        import gsplat
+        _require_gsplat()
 
-    logger.info('Render visualization...')
+    logger.info('Rendering 4D reconstruction videos...')
 
     camera_size = input_images_np[0].shape[:2]
     if any(frame.shape[:2] != camera_size for frame in input_images_np):
@@ -706,7 +701,7 @@ def render_recon4d(*, input_images_pt: list[torch.Tensor], save_path_tracking: P
     self_points_world = {source: results_pt[(source, source)]['point_map_world'] for source in track_source_indices}
     center_world, scene_scale = compute_scene_center_and_scale(self_points_world, extrinsics_pt)
     if view_mode == 'follow':
-        follow_scales, scene_scale = harmonic_depth_statistics(camera_depths)
+        follow_scales, scene_scale = harmonic_depth_statistics(depth_maps)
     # Color camera history by age, keeping the current target red.
     frustum_palette = _camera_frustum_trail_colors(FRUSTUM_TRAIL_LENGTH, options.target_frustum_color, FRUSTUM_MIN_ALPHA)
     extrinsics_stack_np = np.stack([extrinsics_np[j] for j in range(num_frames)])
@@ -738,10 +733,10 @@ def render_recon4d(*, input_images_pt: list[torch.Tensor], save_path_tracking: P
     world_camera_centers = torch.as_tensor(world_camera_centers_np, device=device)
 
     # Share valid camera depths between the depth background, trail occlusion and color range.
-    depth_valid = [np.isfinite(depth) & (depth > 0) for depth in camera_depths]
-    depth_ranges = [(float(depth[valid].min()), float(depth[valid].max())) for depth, valid in zip(camera_depths, depth_valid) if valid.any()]
+    depth_valid = [np.isfinite(depth) & (depth > 0) for depth in depth_maps]
+    depth_ranges = [(float(depth[valid].min()), float(depth[valid].max())) for depth, valid in zip(depth_maps, depth_valid) if valid.any()]
     if not depth_ranges:
-        logger.warning('No finite non-sky depths for camera visualization; depth background will be black.')
+        logger.warning('No valid non-sky depth values; depth visualization will be black.')
     depth_near, depth_far = (min(bounds[0] for bounds in depth_ranges), max(bounds[1] for bounds in depth_ranges)) if depth_ranges else (1., 2.)
     depth_far = max(depth_far, depth_near * 1.001)
 
@@ -827,11 +822,11 @@ def render_recon4d(*, input_images_pt: list[torch.Tensor], save_path_tracking: P
                 image = torch.nn.functional.interpolate(image.permute(2, 0, 1)[None], size=(options.world_height, options.world_width), mode='area')[0].permute(1, 2, 0)
             return (image.clamp(0, 1) * 255).to(torch.uint8).cpu().numpy()
 
-        for i in trange(num_frames, desc='Rendering recon4d frames'):
+        for i in trange(num_frames, desc='Rendering 4D reconstruction'):
             vertices, attributes = trajectory_segments(trajectory_points, trajectory_valid_masks, tracking_color_maps, world_camera_centers, float(i), options)
-            depth = torch.as_tensor(np.where(depth_valid[i], camera_depths[i], np.inf).astype(np.float32), device=device)
+            depth = torch.as_tensor(np.where(depth_valid[i], depth_maps[i], np.inf).astype(np.float32), device=device)
             input_image = input_images_pt[i].permute(1, 2, 0).float()
-            depth_image = torch.as_tensor(utils3d.np.colorize_depth_map(camera_depths[i], mask=depth_valid[i], near=depth_near, far=depth_far), device=device).float() / 255.
+            depth_image = torch.as_tensor(utils3d.np.colorize_depth_map(depth_maps[i], mask=depth_valid[i], near=depth_near, far=depth_far), device=device).float() / 255.
             rgb, depth_image = camera_trajectory_overlay(torch.stack((input_image, depth_image)), vertices, attributes, intrinsics_pt[i], extrinsics_pt[i], depth, options.trajectory_width).unbind()
             # Keep off-image tracks for the wider overlay; apply in-image visibility in the shared renderer.
             marker_points, marker_colors, marker_visibility = [], [], []
@@ -936,23 +931,19 @@ def render_recon4d(*, input_images_pt: list[torch.Tensor], save_path_tracking: P
                 strip_h, strip_w = preview_strip.shape[:2]
                 canvas[panel_height:panel_height + strip_h, left_width:left_width + strip_w] = preview_strip
                 writers['overview'](canvas)
-        logger.info('Saved %d forward recon4d views and the warp summary to %s', len(camera_names) + len(surface_names), save_path_tracking)
+        logger.info('Saved %d 4D reconstruction videos and overview.mp4 to %s', len(camera_names) + len(surface_names), save_path_tracking)
 
 
 @cli.command('recon3d', help='Perform 3D reconstruction at self time or a selected target time.')
 @click.option('--source', 'recon_source_str', type=str, default='all_frames', help='Specify the source frame indices for reconstruction, e.g., "0,5,10" or "support_frames" for automatic visibility-based selection.')
 @click.option('--max-support-frames', type=click.IntRange(min=1), default=None, help='Maximum automatically selected source frames; only applies to --source support_frames. Omitted means no limit.')
-@click.option('--target', 'recon_target', type=int, default=None, help='Target time for reconstruction. If omitted, every source frame uses a self-query. Output point maps / plys are always in world space.')
-@click.option('--render-mode', type=click.Choice(['gs', 'pcd']), default='pcd', help='' \
-                            'The mode for visualizing point clouds. ' \
-                            '"pcd" mode directly rasterizes points, which is more efficient but may have worse visual quality. ' \
-                            '"gs" mode renders Gaussian splats, which can produce smoother results but is more computationally expensive. The "gs" mode requires GSplatting library'
-)
-@click.option('--ply', 'save_ply_', is_flag=True, help='Whether to save per-source-frame point clouds in .ply format.')
+@click.option('--target', 'recon_target', type=int, default=None, help='Target frame for reconstruction; omitted queries each source at its own time. Point maps and PLY files use world coordinates.')
+@click.option('--render-mode', type=click.Choice(['gs', 'pcd']), default='pcd', help='Visualization renderer: "pcd" for faster point rendering, "gs" for smoother Gaussian splatting (requires gsplat).')
+@click.option('--ply', 'save_ply_', is_flag=True, help='Save per-source point clouds as PLY files.')
 @click.option('--sample-point', type=click.Choice(['pixel', 'voxel']), default='voxel', show_default=True, help='Point sampling for rendering and filtered PLY exports. Maps and the full PLY remain unchanged.')
 @click.option('--pixel-downsample', type=click.IntRange(min=1), default=2, show_default=True, help='Pixel-mode stride along H/W; 1 keeps every pixel. Ignored in voxel mode.')
 @click.option('--voxel-num-samples', type=click.IntRange(min=1), default=3000000, show_default=True, help='Target voxel count per output cloud after filtering and merging sources. Voxel observations are averaged; GS retains full 3D covariance. Per-source PLYs are fused independently.')
-@click.option('--maps', 'save_maps_', is_flag=True, help='Whether to save output maps (point/uncertainty/normal/dynamic/visibility) as images.')
+@click.option('--maps', 'save_maps_', is_flag=True, help='Save predicted point, uncertainty, normal, dynamic and visibility maps.')
 @click.option('--render-video', 'save_render_video_', is_flag=True, help='Save a 1280x720 composite with RGB/timeline, bird, depth and follow views.')
 @click.option('--remove-dynamic', is_flag=True, help='Remove points whose dynamic-mask probability is at least 0.1 from rendering and PLY exports.')
 @click.option('--ground-grid', 'render_ground_grid', is_flag=True, help='Draw a dark-gray 1 m world grid at the lowest predicted point; requires metric output.')
@@ -1003,9 +994,9 @@ def recon3d(
         raise click.BadParameter(f'Target index must be in [0, {num_frames - 1}].', param_hint='--target')
 
     if recon_source_str == 'support_frames':
-        with timeit('Select reconstruction source frames', sync=torch.cuda.synchronize):
+        with timeit('Support-frame selection', sync=torch.cuda.synchronize):
             recon_source_indices = _select_support_frames(ctx, max_support_frames)
-            logger.info('Automatically selected support frames for reconstruction: %s', recon_source_indices)
+            logger.info('Selected support frames: %s', recon_source_indices)
     elif recon_source_str == 'all_frames':
         recon_source_indices = list(range(num_frames))
     else:
@@ -1021,10 +1012,12 @@ def recon3d(
     save_path_recon.mkdir(exist_ok=True, parents=True)
 
     need_gs = render_mode == 'gs' and save_render_video_
+    if need_gs:
+        _require_gsplat()
     need_maps = save_maps_ or save_ply_ or save_render_video_
     pixel_sample = (slice(None, None, pixel_downsample if sample_point == 'pixel' else 1),) * 2
 
-    logger.info('Performing reconstruction...')
+    logger.info('Reconstructing 3D geometry...')
     recon_maps_pt: dict[int, dict] = {}
     self_points_world: dict[int, torch.Tensor] = {}
     gs_depths_pt: dict[int, torch.Tensor] = {}
@@ -1050,7 +1043,7 @@ def recon3d(
     # Add self geometry only for scene framing, source edge filtering and Gaussian scale.
     if save_render_video_ and recon_target is not None:
         queries += [(source, source) for source in recon_source_indices if source != recon_target]
-    with timeit(f'Predict 3D reconstruction maps ({len(queries)} queries)', sync=torch.cuda.synchronize):
+    with timeit(f'3D reconstruction ({len(queries)} queries)', sync=torch.cuda.synchronize):
         results_pt = session.predict_maps(queries, return_point_map_world=True, return_point_map_ego=save_render_video_, return_tangent_map_world=need_gs, return_normal_map_world=save_maps_, return_uncertainty_map=need_maps, return_dynamic_mask=save_maps_ or remove_dynamic, return_visibility_mask=save_maps_, return_sky_mask=need_maps)
 
     # Adapt output names without transforming or blending the session's world maps.
@@ -1072,7 +1065,7 @@ def recon3d(
     target_tag = 'self' if recon_target is None else f'target{recon_target:04d}'
 
     if save_maps_:
-        logger.info('Save reconstruction output maps...')
+        logger.info('Saving reconstruction maps...')
         save_path_maps = save_path_recon / target_tag
         save_path_maps.mkdir(exist_ok=True, parents=True)
         for source in recon_source_indices:
@@ -1088,7 +1081,7 @@ def recon3d(
                 write_probability_map(save_path_maps / f'{input_images_names[source]}_visibility_mask.png', result['visibility_mask'])
 
     if save_ply_:
-        logger.info('Save reconstruction point clouds...')
+        logger.info('Saving per-source point clouds...')
         merged_points, merged_colors = [], []
         for source in recon_source_indices:
             result = recon_maps_np[source]
@@ -1116,7 +1109,7 @@ def recon3d(
                 vertex_colors=colors,
             )
 
-        logger.info('Save merged reconstruction point cloud...')
+        logger.info('Saving merged point cloud...')
         merged_points = np.concatenate(merged_points, axis=0) if merged_points else np.zeros((0, 3), dtype=np.float32)
         merged_colors = np.concatenate(merged_colors, axis=0) if merged_colors else np.zeros((0, 3), dtype=np.uint8)
         if sample_point == 'voxel':
@@ -1130,7 +1123,7 @@ def recon3d(
         )
         logger.info('Merged point cloud: %d points', len(merged_points))
 
-        logger.info('Save complete (unfiltered) reconstruction point cloud...')
+        logger.info('Saving unfiltered point cloud...')
         full_points = []
         full_colors = []
         for source in recon_source_indices:
@@ -1149,10 +1142,10 @@ def recon3d(
             faces=None,
             vertex_colors=full_colors,
         )
-        logger.info('Complete point cloud: %d points', len(full_points))
+        logger.info('Unfiltered point cloud: %d points', len(full_points))
 
     if save_render_video_:
-        logger.info('Render reconstruction visualization...')
+        logger.info('Rendering 3D reconstruction video...')
         ground_grid = make_ground_grid(maps['point_map'] for maps in recon_maps_pt.values()) if render_ground_grid else None
         if render_mode == 'gs':
             points, quats, scales, colors = [], [], [], []
@@ -1239,7 +1232,7 @@ def recon3d(
             points, colors, gaussians=gaussians,
             self_points_world=self_points_world, intrinsics=session.predict_camera_intrinsics() if options.cameras else None,
             extrinsics=extrinsics_pt, target=recon_target, options=options, motion=motion,
-            input_images=input_images_np_u8, camera_depths=_reconstruction_depth_maps(session, options.sky_threshold),
+            input_images=input_images_np_u8, depth_maps=_predict_depth_maps(session, options.sky_threshold),
             world_up=np.array([0., 0., 1.]),
             ground_grid=ground_grid,
         )

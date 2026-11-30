@@ -9,7 +9,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 import torch.types
-import utils3d
+try:
+    import utils3d_moge4d as utils3d
+except ImportError:
+    import utils3d
 
 from .geometry_numpy import _solve_camera_shift_focal, _solve_camera_shift_with_known_focal, _solve_camera_shifts_shared_focal
 

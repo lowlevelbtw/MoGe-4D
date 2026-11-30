@@ -14,7 +14,10 @@ import torch.nn.functional as F
 import torch.utils
 import torch.utils.checkpoint
 import torch.amp
-import utils3d
+try:
+    import utils3d_moge4d as utils3d
+except ImportError:
+    import utils3d
 from huggingface_hub import hf_hub_download
 
 from .base import MoGe4DModelBase, InferenceSessionBase

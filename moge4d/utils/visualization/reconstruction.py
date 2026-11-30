@@ -6,7 +6,10 @@ from typing import Iterator
 
 import numpy as np
 import torch
-import utils3d
+try:
+    import utils3d_moge4d as utils3d
+except ImportError:
+    import utils3d
 from tqdm import trange
 
 from .options import ReconstructionRenderOptions, RenderOptions, ViewMotion
@@ -43,7 +46,7 @@ def render_recon3d(
     extrinsics: dict[int, torch.Tensor],
     target: int | None,
     input_images: list[np.ndarray],
-    camera_depths: list[np.ndarray],
+    depth_maps: list[np.ndarray],
     options: ReconstructionRenderOptions,
     motion: ViewMotion,
     world_up: np.ndarray | None = None,
@@ -51,18 +54,18 @@ def render_recon3d(
 ) -> Iterator[np.ndarray]:
     """Stream CUDA-rendered composites, accepting prepared reconstruction tensors on CPU or CUDA."""
     num_frames = len(input_images)
-    if not num_frames or len(camera_depths) != num_frames or set(extrinsics) != set(range(num_frames)):
+    if not num_frames or len(depth_maps) != num_frames or set(extrinsics) != set(range(num_frames)):
         raise ValueError('Composite reconstruction requires frame-aligned RGB, depth and camera poses.')
     if not self_points_world or any(source not in extrinsics for source in self_points_world):
         raise ValueError('Composite reconstruction requires valid source frames.')
     if target is not None and target not in extrinsics:
-        raise ValueError('Reconstruction target camera is outside the input sequence.')
-    for frame, (image, depth) in enumerate(zip(input_images, camera_depths)):
+        raise ValueError('Reconstruction target frame is outside the input sequence.')
+    for frame, (image, depth) in enumerate(zip(input_images, depth_maps)):
         if image.ndim != 3 or image.shape[-1] != 3 or image.dtype != np.uint8 or image.shape[:2] != depth.shape:
             raise ValueError(f'Frame {frame} requires uint8 RGB and a pixel-aligned depth map.')
 
     center, bird_scale = compute_scene_center_and_scale(self_points_world, extrinsics)
-    follow_scales, scene_scale = harmonic_depth_statistics(camera_depths)
+    follow_scales, scene_scale = harmonic_depth_statistics(depth_maps)
     poses = np.stack([to_numpy(extrinsics[frame]) for frame in range(num_frames)])
     centers = -np.einsum('tji,tj->ti', poses[:, :3, :3], poses[:, :3, 3])
     sources = sorted(set(self_points_world) | ({target} if target is not None else set()))
@@ -96,7 +99,10 @@ def render_recon3d(
     view_sizes = {'bird': (640, 640), 'follow': (600 * options.ssaa, 980 * options.ssaa)}
     view_intrinsics = {name: torch.as_tensor(utils3d.np.intrinsics_from_fov(fov_max=math.radians(90. if name == 'bird' else options.fov), aspect_ratio=size[1] / size[0]), device=points.device) for name, size in view_sizes.items()}
     if gaussians is not None:
-        import gsplat
+        try:
+            import gsplat
+        except ImportError as exc:
+            raise ImportError('Gaussian splatting rendering requires `gsplat>=1.4` (install with `pip install "gsplat>=1.4"` or `pip install -e ".[demo]"`).') from exc
 
         if not isinstance(gaussians, GaussianCovariances):
             quats, scales, opacities = gaussians
@@ -141,13 +147,13 @@ def render_recon3d(
         full_path = torch.stack((centers_pt[:-1], centers_pt[1:]), dim=1)
         yellow, green, red = [points.new_tensor(color, dtype=torch.float32) for color in ((1., 1., 0., 1.), (.1, 1., 0., 1.), (1., .1, 0., 1.))]
 
-    valid_depths = [np.isfinite(depth) & (depth > 0) for depth in camera_depths]
-    near = min(float(depth[valid].min()) for depth, valid in zip(camera_depths, valid_depths) if valid.any())
-    far = max(float(depth[valid].max()) for depth, valid in zip(camera_depths, valid_depths) if valid.any())
+    valid_depths = [np.isfinite(depth) & (depth > 0) for depth in depth_maps]
+    near = min(float(depth[valid].min()) for depth, valid in zip(depth_maps, valid_depths) if valid.any())
+    far = max(float(depth[valid].max()) for depth, valid in zip(depth_maps, valid_depths) if valid.any())
     far = max(far, near * 1.001)
     inset_width = min(300, max(1, round(108 * input_images[0].shape[1] / input_images[0].shape[0])) + 12)
     panel = VideoQueryPanel((120, 1280 - inset_width), input_images, num_frames, background_color=(240, 240, 240))
-    for frame in trange(num_frames, desc='Rendering reconstruction composite'):
+    for frame in trange(num_frames, desc='Rendering 3D reconstruction'):
         bird_pose = torch.as_tensor(animated_camera_extrinsics(center_np, bird_scale, bird_anchor, bird_options, bird_motion, frame, 'bird', world_up), device=points.device)
         follow_pose = torch.as_tensor(follow_poses[frame], device=points.device)
         bird, bird_depth = rasterize('bird', bird_pose)
@@ -175,9 +181,9 @@ def render_recon3d(
             follow = _overlay_lines(follow, current, red.expand(len(current), 4), view_intrinsics['follow'], follow_pose, options.frustum_line_width * options.current_camera_line_scale * options.ssaa, follow_depth)
 
         # Use one clip-wide depth color range and letterbox rather than stretch non-square depth maps.
-        depth_image = np.zeros((*camera_depths[frame].shape, 3), dtype=np.uint8)
+        depth_image = np.zeros((*depth_maps[frame].shape, 3), dtype=np.uint8)
         if valid_depths[frame].any():
-            depth_image = utils3d.np.colorize_depth_map(camera_depths[frame], mask=valid_depths[frame], near=near, far=far)
+            depth_image = utils3d.np.colorize_depth_map(depth_maps[frame], mask=valid_depths[frame], near=near, far=far)
         canvas = np.full((720, 1280, 3), 245, dtype=np.uint8)
         canvas[6:114, 6:inset_width - 6] = fit_image(input_images[frame], (108, inset_width - 12))
         canvas[:120, inset_width:] = panel.draw(queries=[], self_frames=[frame])

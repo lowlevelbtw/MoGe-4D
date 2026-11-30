@@ -7,4 +7,4 @@ opencv-python
 pillow
 tqdm
 typing_extensions
-utils3d @ git+https://github.com/EasternJournalist/utils3d.git
+utils3d_moge4d @ git+https://github.com/EasternJournalist/utils3d_moge4d.git

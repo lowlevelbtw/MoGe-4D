@@ -7,7 +7,10 @@ from functools import lru_cache
 
 import numpy as np
 import torch
-import utils3d
+try:
+    import utils3d_moge4d as utils3d
+except ImportError:
+    import utils3d
 import matplotlib
 import cv2
 from ..geometry_numpy import norm3, dot3
