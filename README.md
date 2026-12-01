@@ -152,19 +152,19 @@ pip install -e ".[demo]"      # or: uv sync --extra demo
 `moge4d.scripts.infer` supports chaining `input` with task subcommands (`recon4d`, `recon3d`, `depth`):
 
 ```bash
-# Dynamic 4D reconstruction demo video
+# Dynamic 4D reconstruction demo video (writes overview.mp4 by default; add --save-all-views for standalone views)
 python -m moge4d.scripts.infer \
     --pretrained microsoft/MoGe-4D \
     --output ./infer_output \
     input --path path/to/video.mp4 --slice 0:100:1 \
-    recon4d --source support_frames --render-video
+    recon4d --source support_frames
 
 # Chain multiple tasks on the same encoded input (or chain multiple inputs)
 python -m moge4d.scripts.infer \
     --pretrained microsoft/MoGe-4D \
     --output ./infer_output \
     input --path path/to/video.mp4 --resize 640 \
-    recon4d --render-video \
+    recon4d \
     recon3d --render-video \
     depth --render-video
 ```

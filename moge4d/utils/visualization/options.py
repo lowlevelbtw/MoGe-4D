@@ -33,7 +33,7 @@ class RenderOptions:
     # Omit None terms from the tolerance sum; both None disables tangent-edge filtering.
     tangent_edge_atol: float | None = 1.
     tangent_edge_rtol: float | None = 1.
-    trajectory_stride: int = 12
+    trajectory_stride: int = 8
     track_point_stride: int = 16
     track_point_size: float = 4
     trajectory_length: int = 20

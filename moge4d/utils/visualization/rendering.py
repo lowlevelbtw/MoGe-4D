@@ -3,7 +3,6 @@
 import math
 from typing import Iterable, Literal
 
-import numpy as np
 import torch
 try:
     import utils3d_moge4d as utils3d
@@ -14,31 +13,56 @@ from .options import PANEL_BACKGROUND_COLOR, RenderOptions
 
 
 @torch.no_grad()
-def make_ground_grid(point_maps: Iterable[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build dark-gray 1-unit grid lines at the minimum finite world Z, spanning all maps' XY bounds."""
-    bounds = []
+def ground_grid_height(point_maps: Iterable[torch.Tensor]) -> float:
+    """Find the lowest world Z among finite points, without materializing the full cloud."""
+    heights = []
     for points in point_maps:
         points = points.reshape(-1, 3)
         if not points.numel():
             continue
-        finite = torch.isfinite(points).all(dim=-1, keepdim=True)
-        bounds.append(torch.stack((torch.where(finite, points, torch.inf).amin(0), torch.where(finite, points, -torch.inf).amax(0))))
-    if not bounds:
+        heights.append(torch.where(torch.isfinite(points).all(dim=-1), points[:, 2], torch.inf).amin())
+    height = torch.stack(heights).amin().item() if heights else math.inf
+    if not math.isfinite(height):
         raise ValueError('Ground grid requires finite world points.')
-    # Reduce each map on-device; transfer only six bounds, not the dense point cloud.
-    bounds = torch.stack(bounds)
-    lower, upper = torch.stack((bounds[:, 0].amin(0), bounds[:, 1].amax(0))).cpu().tolist()
-    if not all(math.isfinite(value) for value in (*lower, *upper)):
-        raise ValueError('Ground grid requires finite world points.')
-    xmin, ymin = math.floor(lower[0]), math.floor(lower[1])
-    xmax, ymax = max(xmin + 1, math.ceil(upper[0])), max(ymin + 1, math.ceil(upper[1]))
-    x, y = np.arange(xmin, xmax + 1, dtype=np.float32), np.arange(ymin, ymax + 1, dtype=np.float32)
-    vertices = np.empty((len(x) + len(y), 2, 3), dtype=np.float32)
-    vertices[:, :, 2] = lower[2]
-    vertices[:len(x), :, 0], vertices[:len(x), :, 1] = x[:, None], (ymin, ymax)
-    vertices[len(x):, :, 0], vertices[len(x):, :, 1] = (xmin, xmax), y[:, None]
-    vertices = torch.as_tensor(vertices, device=bounds.device)
-    return vertices, vertices.new_tensor([.25, .25, .25, 1.]).expand(len(vertices), 4)
+    return height
+
+
+def project_ground_grid(size: tuple[int, int], height: float, intrinsics: torch.Tensor, extrinsics: torch.Tensor, scene_scale: float, line_width: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ground hit depth and unoccluded opacity, shared by all surfaces at this camera."""
+    h, w = size
+    rotation = extrinsics[:3, :3].float()
+    eye = -rotation.T @ extrinsics[:3, 3].float()
+    # Unproject pixel centers with unit camera Z so the hit parameter compares directly to scene depth.
+    basis = rotation.T @ torch.linalg.inv_ex(intrinsics.float()).inverse
+    du, dv = basis[:, 0] / w, basis[:, 1] / h
+    u = torch.arange(w, device=rotation.device, dtype=torch.float32) + .5
+    v = torch.arange(h, device=rotation.device, dtype=torch.float32) + .5
+    ray = u[:, None] * du + v[:, None, None] * dv + basis[:, 2]
+    rz = ray[..., 2]
+    valid_ray = rz.abs() > 1e-7
+    inv_z = torch.where(valid_ray, rz, 1.).reciprocal()
+    t = (height - eye[2]) * inv_z
+    xy = eye[:2] + t[..., None] * ray[..., :2]
+
+    # Differentiate the ray-plane hit to convert world distances into pixel widths at grazing angles.
+    slope = ray[..., :2] * inv_z[..., None]
+    footprint = t.abs()[..., None] * torch.hypot(du[:2] - slope * du[2], dv[:2] - slope * dv[2])
+    distance_px = (xy - xy.round()).abs() / footprint.clamp_min(1e-8)
+    coverage = (.5 * (line_width + 1.) - distance_px).clamp(0, 1)
+    # Suppress unresolved lines independently on each axis, then fade by eye-to-hit distance.
+    coverage *= (1. - 2. * footprint * line_width).clamp(0, 1)
+    fade = torch.exp(-t.abs() * ray.norm(dim=-1) / (4. * scene_scale))
+    return t, torch.where(valid_ray & (t > 0), coverage.amax(-1) * fade, 0.)
+
+
+def blend_ground_grid(image: torch.Tensor, depth: torch.Tensor, grid: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    hit_depth, opacity = grid
+    alpha = torch.where(hit_depth < depth, opacity, 0.)
+    return torch.lerp(image, image.new_tensor(.25), alpha[..., None].to(image.dtype))
+
+
+def overlay_ground_grid(image: torch.Tensor, height: float, intrinsics: torch.Tensor, extrinsics: torch.Tensor, depth: torch.Tensor, scene_scale: float, line_width: float) -> torch.Tensor:
+    return blend_ground_grid(image, depth, project_ground_grid(depth.shape, height, intrinsics, extrinsics, scene_scale, line_width))
 
 
 def render_points(size: tuple[int, int], *, points: torch.Tensor, attributes: torch.Tensor, intrinsics: torch.Tensor, extrinsics: torch.Tensor, point_size: float, point_shape: Literal['triangle', 'square', 'pentagon', 'hexagon', 'circle'] = 'square', background: torch.Tensor | None = None, return_depth: bool = False) -> dict[str, torch.Tensor]:

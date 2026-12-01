@@ -17,7 +17,7 @@ from .camera import animated_camera_extrinsics, compute_scene_center_and_scale, 
 from ..torch_utils import to_numpy
 from .panels import VideoQueryPanel
 from .image import fit_image
-from .rendering import render_points, line_overlay
+from .rendering import render_points, line_overlay, overlay_ground_grid
 
 
 @dataclass
@@ -50,7 +50,7 @@ def render_recon3d(
     options: ReconstructionRenderOptions,
     motion: ViewMotion,
     world_up: np.ndarray | None = None,
-    ground_grid: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ground_grid: float | None = None,
 ) -> Iterator[np.ndarray]:
     """Stream CUDA-rendered composites, accepting prepared reconstruction tensors on CPU or CUDA."""
     num_frames = len(input_images)
@@ -69,11 +69,9 @@ def render_recon3d(
     poses = np.stack([to_numpy(extrinsics[frame]) for frame in range(num_frames)])
     centers = -np.einsum('tji,tj->ti', poses[:, :3, :3], poses[:, :3, 3])
     sources = sorted(set(self_points_world) | ({target} if target is not None else set()))
-    bird_anchor = None
-    if world_up is None:
-        bird_anchor = np.eye(4, dtype=np.float32)
-        source_rotations = poses[list(self_points_world), :3, :3]
-        bird_anchor[:3, :3] = utils3d.np.kabsch(source_rotations.mean(0))
+    bird_anchor = np.eye(4, dtype=np.float32)
+    source_rotations = poses[list(self_points_world), :3, :3]
+    bird_anchor[:3, :3] = utils3d.np.kabsch(source_rotations.mean(0))
     bird_options = RenderOptions(zoom=1.5, roll=0., fov=90.)
     bird_motion = ViewMotion(azimuth_range=(-25., 25.), elevation_range=(10., 15.), view_period=90)
     follow_options = RenderOptions(zoom=options.zoom, roll=options.roll, fov=options.fov, follow_smooth_sigma=options.follow_smooth_sigma)
@@ -89,8 +87,6 @@ def render_recon3d(
     if not torch.cuda.is_available():
         raise RuntimeError('Reconstruction rendering requires CUDA for point, line and Gaussian rasterization.')
     points, colors = points.to(device), colors.to(device)
-    if ground_grid is not None:
-        ground_grid = ground_grid[0].to(device), ground_grid[1].to(device)
     if isinstance(gaussians, GaussianCovariances):
         gaussians = GaussianCovariances(gaussians.covariances.to(device), gaussians.opacities.to(device))
     elif gaussians is not None:
@@ -154,13 +150,14 @@ def render_recon3d(
     inset_width = min(300, max(1, round(108 * input_images[0].shape[1] / input_images[0].shape[0])) + 12)
     panel = VideoQueryPanel((120, 1280 - inset_width), input_images, num_frames, background_color=(240, 240, 240))
     for frame in trange(num_frames, desc='Rendering 3D reconstruction'):
-        bird_pose = torch.as_tensor(animated_camera_extrinsics(center_np, bird_scale, bird_anchor, bird_options, bird_motion, frame, 'bird', world_up), device=points.device)
+        bird_pose = torch.as_tensor(animated_camera_extrinsics(center_np, bird_scale, bird_anchor, bird_options, bird_motion, frame, 'bird'), device=points.device)
         follow_pose = torch.as_tensor(follow_poses[frame], device=points.device)
         bird, bird_depth = rasterize('bird', bird_pose)
         follow, follow_depth = rasterize('follow', follow_pose)
         if ground_grid is not None:
-            bird = _overlay_lines(bird, *ground_grid, view_intrinsics['bird'], bird_pose, 640 / 300, bird_depth)
-            follow = _overlay_lines(follow, *ground_grid, view_intrinsics['follow'], follow_pose, options.ssaa, follow_depth)
+            assert bird_depth is not None and follow_depth is not None
+            bird = overlay_ground_grid(bird, ground_grid, view_intrinsics['bird'], bird_pose, bird_depth, bird_scale, 640 / 300)
+            follow = overlay_ground_grid(follow, ground_grid, view_intrinsics['follow'], follow_pose, follow_depth, scene_scale, options.ssaa)
         if options.cameras:
             # Keep the current-camera dot fixed in output pixels after the 640-to-300 bird resize.
             bird = _overlay_lines(bird, full_path, yellow.expand(len(full_path), 4), view_intrinsics['bird'], bird_pose, options.frustum_line_width)
