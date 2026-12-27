@@ -740,6 +740,7 @@ class MoGe4DModel(MoGe4DModelBase):
         """Create a reusable inference session for calibrated geometry and motion queries.
 
         Encode the input sequence immediately; solve camera calibration and poses only when requested outputs need them.
+        By default, use 500 spatial context tokens per frame, matching the visualization CLI.
         Metric scaling and world alignment are fixed options for the session.
         `fov` supplies horizontal FOV in radians, shared or per frame; otherwise focal lengths are estimated.
         """
@@ -804,7 +805,7 @@ class InferenceSession(InferenceSessionBase):
         self.model = model
         self.images = images
         self.times = times
-        self.num_tokens_context = num_tokens_context  
+        self.num_tokens_context = 500 if num_tokens_context is None else num_tokens_context
         self.shared_focal = shared_focal
         if pose_graph_mode not in ('rigid', 'similar'):
             raise ValueError(f"Unsupported pose graph mode: {pose_graph_mode!r}")
